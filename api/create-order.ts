@@ -265,8 +265,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       },
     })
   } catch (e) {
-    if (e instanceof OrderError) return res.status(e.status).json({ error: e.message })
-    console.error('create-order error', e)
-    return res.status(500).json({ error: 'Could not place your order. Please try again.' })
+     again.' })
   }
 }
