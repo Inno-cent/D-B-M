@@ -180,6 +180,17 @@ export const useOrdersStore = defineStore('orders', () => {
   }
 
   return {
-   
+    orders,
+    loading,
+    error,
+    adminOrders,
+    adminLoading,
+    adminError,
+    reconfirmPrices,
+    createOrder,
+    fetchMyOrders,
+    fetchAllOrders,
+    fetchOrderItems,
+    fetchOrderByRef,
   }
 })
