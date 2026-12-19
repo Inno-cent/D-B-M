@@ -1,0 +1,16 @@
+Travo check - 11/09/2026 19:55:56
+
+=== 1. Address search ===
+{"errors":["Address search is unavailable right now. Please try again, or send the address as text."]}
+HTTP status: 503   time: 6.265439s
+
+
+=== 2. Quote, dropoff as text ===
+{"request_id":"request_wGKazDI","service_type":"ship-a-parcel-or-package-send-parcel","distance_m":613,"duration_s":43,"addresses":{"pickup":{"address":"12 Warehouse Rd, Ikeja, Lagos","street1":"12 Warehouse Rd, Ikeja, Lagos","country":"NG","latitude":6.6018,"longitude":3.3515,"precision":"exact","source":"coordinates"},"dropoff":{"address":"12 Allen Ave, Allen, Ikeja 101233, Lagos, Nigeria","street1":"12 Allen Avenue","area":"Allen","city":"Ikeja","state":"Lagos","country":"NG","latitude":6.5974061,"longitude":3.3548596,"precision":"exact","source":"geocoded"}},"quotes":[{"id":"quote_rHMNLFE","service":{"id":"service_eVVGoXH","name":"Parcel size up to 1kg","type":"ship-a-parcel-or-package-send-parcel"},"amount":162260,"amount_display":"\u20a61,622.60","currency":"NGN","items":[{"code":"BASE_FEE","details":"Base Fee","amount":150000},{"code":"BASE_FEE","details":"Service Fee","amount":12260}],"expires_at":"2026-11-11T18:56:04+00:00"}]}
+HTTP status: 200   time: 2.382755s
+
+
+=== 3. Quote, dropoff as coordinates ===
+{"request_id":"request_s6bDGfh","service_type":"ship-a-parcel-or-package-send-parcel","distance_m":616,"duration_s":43,"addresses":{"pickup":{"address":"12 Warehouse Rd, Ikeja, Lagos","street1":"12 Warehouse Rd, Ikeja, Lagos","country":"NG","latitude":6.6018,"longitude":3.3515,"precision":"exact","source":"coordinates"},"dropoff":{"address":"12 Allen Avenue","street1":"12 Allen Avenue","country":"NG","latitude":6.5974,"longitude":3.3549,"precision":"exact","source":"coordinates"}},"quotes":[{"id":"quote_ewUdixS","service":{"id":"service_eVVGoXH","name":"Parcel size up to 1kg","type":"ship-a-parcel-or-package-send-parcel"},"amount":162320,"amount_display":"\u20a61,623.20","currency":"NGN","items":[{"code":"BASE_FEE","details":"Base Fee","amount":150000},{"code":"BASE_FEE","details":"Service Fee","amount":12320}],"expires_at":"2026-11-11T18:56:07+00:00"}]}
+HTTP status: 200   time: 1.997686s
+

@@ -180,7 +180,7 @@ const compressImage = async (file: File): Promise<{ blob: Blob; ext: string }> =
 
 export const useAdminCatalogStore = defineStore('adminCatalog', () => {
   const products = ref<AdminProductRow[]>([])
-  const variants = ref<AdminVariantRow[]>([])
+  const variants = ref<AdminVariantRow[]>([]) 
   const categories = ref<AdminCategory[]>([])
   const prices = ref<AdminPriceRow[]>([])
   const loading = ref(false)

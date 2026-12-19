@@ -3,7 +3,7 @@ import { ref } from 'vue'
 import { supabase } from '../lib/supabase'
 import { useAuthStore } from './auth'
 import { usePricesStore } from './prices'
-import type { Order, OrderItem, PaymentMethod } from '../types/database'
+import type { Order, OrderItem } from '../types/database'
 import type { CartItem } from './cart'
 
 export interface PriceMismatch {
@@ -11,6 +11,34 @@ export interface PriceMismatch {
   product_name: string
   cart_price: number
   live_price: number
+}
+
+// What /api/create-order returns for a new order.
+export interface CreatedOrder {
+  id: string
+  ref: string
+  subtotal_ngn: number
+  delivery_fee_ngn: number
+  total_ngn: number
+  travo_quote_id: string | null
+  travo_request_id: string | null
+}
+
+export interface TotalChangedDetails {
+  items: { slug: string; price_ngn: number }[]
+  quote: { quote_id: string; request_id: string | null; amount_kobo: number; fee_ngn: number }
+  subtotal_ngn: number
+  delivery_fee_ngn: number
+  total_ngn: number
+}
+
+/** Thrown when prices or the delivery fee changed since the customer last looked. */
+export class TotalChangedError extends Error {
+  details: TotalChangedDetails
+  constructor(details: TotalChangedDetails) {
+    super('Prices or delivery changed. Please review your order.')
+    this.details = details
+  }
 }
 
 export const useOrdersStore = defineStore('orders', () => {
@@ -43,85 +71,50 @@ export const useOrdersStore = defineStore('orders', () => {
     return mismatches
   }
 
+  // The browser no longer writes orders (or any prices) to the database.
+  // It sends WHAT the customer wants; /api/create-order prices every line from
+  // trusted data, requests the Travo delivery fee itself, and saves the order.
+  // `expectedTotalNgn` is the total the customer is looking at — if the real
+  // total differs, the server creates nothing and answers with the new numbers
+  // (see TotalChangedError) so the customer can review and confirm.
   const createOrder = async (params: {
     items: CartItem[]
     fullName: string
     phone: string
     deliveryAddress: string
     state: string
-    deliveryFeeNgn: number
-    travoQuoteId: string
-    travoRequestId: string | null
-    paymentMethod: PaymentMethod
-  }): Promise<Order> => {
-    const auth = useAuthStore()
-    if (!auth.user) throw new Error('You must be logged in to place an order')
+    /** place_id of the address suggestion the customer picked, if any. */
+    placeId?: string | null
+    expectedTotalNgn: number
+  }): Promise<CreatedOrder> => {
+    const { data: sessionData } = await supabase.auth.getSession()
+    const token = sessionData.session?.access_token
+    if (!token) throw new Error('You must be logged in to place an order')
 
-    const subtotalNgn = params.items.reduce((sum, i) => sum + i.price_ngn * i.quantity, 0)
-    const totalNgn = subtotalNgn + params.deliveryFeeNgn
-
-    const { data: order, error: orderErr } = await supabase
-      .from('orders')
-      .insert({
-        user_id: auth.user.id,
-        full_name: params.fullName,
+    const res = await fetch('/api/create-order', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        items: params.items.map((i) => ({ slug: i.product_slug, quantity: i.quantity })),
+        fullName: params.fullName,
         phone: params.phone,
-        delivery_address: params.deliveryAddress,
+        deliveryAddress: params.deliveryAddress,
         state: params.state,
-        delivery_fee_ngn: params.deliveryFeeNgn,
-        travo_quote_id: params.travoQuoteId,
-        travo_request_id: params.travoRequestId,
-        subtotal_ngn: subtotalNgn,
-        total_ngn: totalNgn,
-        payment_method: params.paymentMethod,
-        payment_status: 'pending',
-        order_status: 'pending',
-      })
-      .select()
-      .single()
+        ...(params.placeId ? { placeId: params.placeId } : {}),
+        expected_total_ngn: params.expectedTotalNgn,
+      }),
+    })
+    const body = await res.json().catch(() => ({}))
 
-    if (orderErr) throw orderErr
-    const createdOrder = order as Order
-
-    const orderItemsPayload = params.items.map((i) => ({
-      order_id: createdOrder.id,
-      product_slug: i.product_slug,
-      product_name: i.product_name,
-      quantity: i.quantity,
-      unit: i.unit,
-      price_ngn: i.price_ngn,
-      subtotal_ngn: i.price_ngn * i.quantity,
-    }))
-
-    const { error: itemsErr } = await supabase.from('order_items').insert(orderItemsPayload)
-
-    if (itemsErr) {
-      throw new Error(
-        `Order ${createdOrder.ref} was created but items failed to save: ${itemsErr.message}`,
-      )
+    if (res.status === 409 && body.code === 'TOTAL_CHANGED') {
+      throw new TotalChangedError(body as TotalChangedDetails)
     }
+    if (!res.ok) throw new Error(body.error || 'Could not place your order. Please try again.')
 
-    orders.value.unshift(createdOrder)
-    return createdOrder
-  }
-
-  const confirmPayment = async (orderId: string, paystackRef: string, paystackData: unknown) => {
-    const { data, error: err } = await supabase
-      .from('orders')
-      .update({
-        payment_status: 'paid',
-        order_status: 'confirmed',
-        paystack_ref: paystackRef,
-        paystack_data: paystackData,
-      })
-      .eq('id', orderId)
-      .select()
-      .single()
-    if (err) throw err
-    const updated = data as Order
-    const idx = orders.value.findIndex((o) => o.id === orderId)
-    if (idx !== -1) orders.value[idx] = updated
-    return updated
+    const created = body.order as CreatedOrder
+    // Keep the "my orders" list fresh without a second round trip.
+    orders.value = orders.value.filter((o) => o.id !== created.id)
+    return created
   }
 
   const fetchMyOrders = async (userId: string) => {
@@ -195,7 +188,6 @@ export const useOrdersStore = defineStore('orders', () => {
     adminError,
     reconfirmPrices,
     createOrder,
-    confirmPayment,
     fetchMyOrders,
     fetchAllOrders,
     fetchOrderItems,
