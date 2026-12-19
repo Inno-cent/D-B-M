@@ -446,7 +446,8 @@ const onAddressKeydown = (e: KeyboardEvent) => {
     activeIndex.value = (activeIndex.value - 1 + n) % n
   } else if (e.key === 'Enter' && activeIndex.value >= 0) {
     e.preventDefault()
-    pickSuggestion(suggestions.value[activeIndex.value])
+    const suggestion = suggestions.value[activeIndex.value]
+    if (suggestion) pickSuggestion(suggestion)
   } else if (e.key === 'Escape') {
     showSuggestions.value = false
   }

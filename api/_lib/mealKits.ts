@@ -16,108 +16,108 @@ interface KitData {
 }
 
 export const MEAL_KITS: Record<string, KitData> = {
-  "jollof-rice-kit": {
-    "name": "Jollof Rice Kit",
-    "sizes": {
-      "2": 4500,
-      "4": 7500,
-      "6": 9500
+  'jollof-rice-kit': {
+    name: 'Jollof Rice Kit',
+    sizes: {
+      '2': 4500,
+      '4': 7500,
+      '6': 9500,
     },
-    "addOns": {
-      "chicken": {
-        "name": "Chicken",
-        "priceNgn": 2500
+    addOns: {
+      chicken: {
+        name: 'Chicken',
+        priceNgn: 2500,
       },
-      "beef": {
-        "name": "Beef",
-        "priceNgn": 3000
+      beef: {
+        name: 'Beef',
+        priceNgn: 3000,
       },
-      "beef-2": {
-        "name": "Beef (Assorted)",
-        "priceNgn": 3500
+      'beef-2': {
+        name: 'Beef (Assorted)',
+        priceNgn: 3500,
       },
-      "goat-meat": {
-        "name": "Goat Meat",
-        "priceNgn": 4200
-      }
-    }
+      'goat-meat': {
+        name: 'Goat Meat',
+        priceNgn: 4200,
+      },
+    },
   },
-  "egusi-soup-kit": {
-    "name": "Egusi Soup Kit",
-    "sizes": {
-      "2": 4200,
-      "4": 7000,
-      "6": 9000
+  'egusi-soup-kit': {
+    name: 'Egusi Soup Kit',
+    sizes: {
+      '2': 4200,
+      '4': 7000,
+      '6': 9000,
     },
-    "addOns": {
-      "chicken": {
-        "name": "Chicken",
-        "priceNgn": 2500
+    addOns: {
+      chicken: {
+        name: 'Chicken',
+        priceNgn: 2500,
       },
-      "stockfish": {
-        "name": "Stockfish",
-        "priceNgn": 3800
-      }
-    }
+      stockfish: {
+        name: 'Stockfish',
+        priceNgn: 3800,
+      },
+    },
   },
-  "fried-rice-kit": {
-    "name": "Fried Rice Kit",
-    "sizes": {
-      "2": 4800,
-      "4": 8000,
-      "6": 10500
+  'fried-rice-kit': {
+    name: 'Fried Rice Kit',
+    sizes: {
+      '2': 4800,
+      '4': 8000,
+      '6': 10500,
     },
-    "addOns": {
-      "chicken": {
-        "name": "Chicken",
-        "priceNgn": 2500
+    addOns: {
+      chicken: {
+        name: 'Chicken',
+        priceNgn: 2500,
       },
-      "prawns": {
-        "name": "Prawns",
-        "priceNgn": 4500
-      }
-    }
+      prawns: {
+        name: 'Prawns',
+        priceNgn: 4500,
+      },
+    },
   },
-  "pepper-soup-kit": {
-    "name": "Pepper Soup Kit",
-    "sizes": {
-      "2": 4300,
-      "4": 7200,
-      "6": 9200
+  'pepper-soup-kit': {
+    name: 'Pepper Soup Kit',
+    sizes: {
+      '2': 4300,
+      '4': 7200,
+      '6': 9200,
     },
-    "addOns": {
-      "goat-meat": {
-        "name": "Goat Meat",
-        "priceNgn": 4200
+    addOns: {
+      'goat-meat': {
+        name: 'Goat Meat',
+        priceNgn: 4200,
       },
-      "catfish": {
-        "name": "Catfish",
-        "priceNgn": 3900
+      catfish: {
+        name: 'Catfish',
+        priceNgn: 3900,
       },
-      "cow-leg": {
-        "name": "Cow Leg",
-        "priceNgn": 3600
-      }
-    }
+      'cow-leg': {
+        name: 'Cow Leg',
+        priceNgn: 3600,
+      },
+    },
   },
-  "efo-riro-kit": {
-    "name": "Efo Riro Kit",
-    "sizes": {
-      "2": 4000,
-      "4": 6800,
-      "6": 8800
+  'efo-riro-kit': {
+    name: 'Efo Riro Kit',
+    sizes: {
+      '2': 4000,
+      '4': 6800,
+      '6': 8800,
     },
-    "addOns": {
-      "beef": {
-        "name": "Beef",
-        "priceNgn": 3000
+    addOns: {
+      beef: {
+        name: 'Beef',
+        priceNgn: 3000,
       },
-      "shaki": {
-        "name": "Shaki (Tripe)",
-        "priceNgn": 2800
-      }
-    }
-  }
+      shaki: {
+        name: 'Shaki (Tripe)',
+        priceNgn: 2800,
+      },
+    },
+  },
 }
 
 export interface PricedMealKit {
@@ -129,28 +129,29 @@ const SLUG_RE = /^(.+?)--serves(\d+)(?:--(.+))?$/
 
 /** Returns null when the slug is not a meal-kit line, or throws on a malformed one. */
 export const priceMealKitSlug = (slug: string): PricedMealKit | null => {
-  const m = slug.match(SLUG_RE)
-  if (!m) return null
-  const kit = MEAL_KITS[m[1]]
+  const [, kitSlug, servings, addOns] = slug.match(SLUG_RE) ?? []
+  if (!kitSlug || !servings) return null
+  const kit = MEAL_KITS[kitSlug]
   if (!kit) return null
 
-  const size = kit.sizes[m[2]]
+  const size = kit.sizes[servings]
   if (size === undefined) throw new Error(`Unknown size for ${kit.name}`)
 
   let unit = size
   const labels: string[] = []
-  if (m[3]) {
-    for (const part of m[3].split('_')) {
-      const a = part.match(/^(.+)x(\d+)$/)
-      const addOn = a ? kit.addOns[a[1]] : undefined
-      const qty = a ? parseInt(a[2], 10) : 0
-      if (!a || !addOn || qty < 1 || qty > 99) throw new Error(`Unknown add-on in ${kit.name}`)
+  if (addOns) {
+    for (const part of addOns.split('_')) {
+      const [, addOnId, quantity] = part.match(/^(.+)x(\d+)$/) ?? []
+      if (!addOnId || !quantity) throw new Error(`Unknown add-on in ${kit.name}`)
+      const addOn = kit.addOns[addOnId]
+      const qty = parseInt(quantity, 10)
+      if (!addOn || qty < 1 || qty > 99) throw new Error(`Unknown add-on in ${kit.name}`)
       unit += addOn.priceNgn * qty
       labels.push(qty > 1 ? `${addOn.name} x${qty}` : addOn.name)
     }
   }
   return {
-    name: `${kit.name} (Serves ${m[2]})${labels.length ? ` + ${labels.join(', ')}` : ''}`,
+    name: `${kit.name} (Serves ${servings})${labels.length ? ` + ${labels.join(', ')}` : ''}`,
     unitPriceNgn: unit,
   }
 }

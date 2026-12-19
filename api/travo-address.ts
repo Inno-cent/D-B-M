@@ -34,9 +34,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'GET') return res.status(405).json({ error: 'Use GET' })
   res.setHeader('Cache-Control', 'no-store')
 
-  const ip = String(req.headers['x-forwarded-for'] ?? req.socket?.remoteAddress ?? 'unknown')
-    .split(',')[0]
-    .trim()
+  const forwardedFor = String(
+    req.headers['x-forwarded-for'] ?? req.socket?.remoteAddress ?? 'unknown',
+  )
+  const ip = forwardedFor.split(',')[0]?.trim() || 'unknown'
   if (tooMany(ip)) return res.status(429).json({ error: 'Too many requests', results: [] })
 
   const one = (v: unknown) => (Array.isArray(v) ? v[0] : v)

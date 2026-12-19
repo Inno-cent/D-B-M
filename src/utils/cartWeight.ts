@@ -16,7 +16,7 @@ const parseWeightKg = (text: string): number | null => {
   // "1-4l" is how slugs write 1.4 L
   const normalised = text.toLowerCase().replace(/(\d)-(\d)/g, '$1.$2')
   const m = normalised.match(/(\d+(?:\.\d+)?)\s*(kg|g|l|ml|ltr|litre|litres)\b/)
-  if (!m) return null
+  if (!m || !m[1]) return null
   const n = parseFloat(m[1])
   switch (m[2]) {
     case 'kg':
@@ -34,7 +34,9 @@ const parseWeightKg = (text: string): number | null => {
 }
 
 export const itemWeightKg = (item: CartItem): number => {
-  const packSize = item.product_slug.includes('--') ? item.product_slug.split('--').pop()! : ''
+  const packSize = item.product_slug.includes('--')
+    ? (item.product_slug.split('--').pop() ?? '')
+    : ''
   return parseWeightKg(packSize) ?? parseWeightKg(item.unit) ?? DEFAULT_ITEM_KG
 }
 

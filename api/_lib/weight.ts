@@ -13,7 +13,7 @@ const parseWeightKg = (text: string): number | null => {
   // "1-4l" is how slugs write 1.4 L
   const normalised = text.toLowerCase().replace(/(\d)-(\d)/g, '$1.$2')
   const m = normalised.match(/(\d+(?:\.\d+)?)\s*(kg|g|l|ml|ltr|litre|litres)\b/)
-  if (!m) return null
+  if (!m || !m[1]) return null
   const n = parseFloat(m[1])
   switch (m[2]) {
     case 'kg':
@@ -37,7 +37,7 @@ export interface WeighableLine {
 }
 
 export const lineWeightKg = (l: { slug: string; unit: string }): number => {
-  const packSize = l.slug.includes('--') ? l.slug.split('--').pop()! : ''
+  const packSize = l.slug.includes('--') ? (l.slug.split('--').pop() ?? '') : ''
   return parseWeightKg(packSize) ?? parseWeightKg(l.unit) ?? DEFAULT_ITEM_KG
 }
 
