@@ -243,6 +243,7 @@
 
           <!-- Validation message -->
           <p v-if="formError" class="text-sm text-red-600 font-medium">{{ formError }}</p>
+          <RouterLink v-if="savedOrderRef" :to="`/orders/${savedOrderRef}`" class="text-sm font-semibold text-forest-700 underline">View saved order / resume payment</RouterLink>
         </div>
 
         <!-- Summary -->
@@ -307,7 +308,7 @@
 import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { useCartStore } from '../stores/cart'
-import { useOrdersStore, TotalChangedError, type PriceMismatch } from '../stores/orders'
+import { useOrdersStore, TotalChangedError, PaymentPriceChangedError, orderPayment, type PriceMismatch } from '../stores/orders'
 import { useAuthStore } from '../stores/auth'
 import { usePaystack } from '../composables/usePaystack'
 import { useSeo } from '../composables/useSeo'
@@ -318,6 +319,7 @@ import {
   type AddressSuggestion,
 } from '../services/travoService'
 import { estimateCartWeightKg } from '../utils/cartWeight'
+import { checkoutKeyFor, rememberCheckoutOrder } from '../utils/checkoutSession'
 
 const router = useRouter()
 const cart     = useCartStore()
@@ -329,7 +331,7 @@ useSeo({
   path: '/checkout',
   noindex: true,
 })
-const { openPaystackPopup, isConfigured } = usePaystack()
+const { openPaystackPopup } = usePaystack()
 
 const form = ref({
   fullName:      auth.profile?.full_name ?? '',
@@ -573,6 +575,7 @@ const applyLivePrices = () => {
 
 const formError = ref('')
 const submitting = ref(false)
+const savedOrderRef = ref<string | null>(null)
 
 const validate = (): string | null => {
   if (!form.value.fullName.trim())  return 'Full name is required.'
@@ -584,6 +587,7 @@ const validate = (): string | null => {
 }
 
 const handlePay = async () => {
+  if (submitting.value) return
   formError.value = ''
 
   const validationError = validate()
@@ -604,54 +608,55 @@ const handlePay = async () => {
       return
     }
 
-    // Check this BEFORE creating an order, so a missing Paystack key can't
-    // leave an unpayable pending order behind.
-    if (!isConfigured) {
-      formError.value = 'Payment is not configured. Contact support.'
-      submitting.value = false
+    if (!auth.user) throw new Error('Please sign in to pay.')
+    const userId=auth.user.id
+    const details = {
+      items: cart.items.map(i=>({...i})),
+      fullName: form.value.fullName,
+      phone: form.value.phone,
+      deliveryAddress: form.value.address,
+      state: form.value.state,
+      placeId: selectedPlace.value?.place_id,
+      expectedTotalNgn: totalNgn.value,
+    }
+    const checkoutKey=await checkoutKeyFor(userId,details)
+    const order=await ordersStore.createOrder({...details,checkoutKey})
+    savedOrderRef.value=order.ref
+    rememberCheckoutOrder(userId,checkoutKey,order.ref)
+
+    // A previous request may have already created or even paid this order.
+    // Never pay a different total without reviewing its saved details.
+    if(order.payment_status==='paid'||Math.round(order.total_ngn*100)!==Math.round(details.expectedTotalNgn*100)){
+      submitting.value=false
+      await router.push(`/orders/${order.ref}`)
       return
     }
-
-    // The server prices the order itself (item prices + a fresh Travo
-    // delivery quote). We only tell it what the customer is looking at.
-    const order = await ordersStore.createOrder({
-      items:            cart.items,
-      fullName:         form.value.fullName,
-      phone:            form.value.phone,
-      deliveryAddress:  form.value.address,
-      state:            form.value.state,
-      placeId:          selectedPlace.value?.place_id,
-      expectedTotalNgn: totalNgn.value,
-    })
-
-    // NOTE: assumes auth.user has an `.email` field (raw Supabase user object).
-    // If your auth store only exposes `auth.profile`, swap this for
-    // auth.profile?.email instead.
-    await openPaystackPopup(
-      {
-        email:     auth.user!.email!,
-        amountNgn: order.total_ngn,
-        ref:       order.ref,
-        metadata:  { order_id: order.id, order_ref: order.ref, travo_quote_id: order.travo_quote_id },
-      },
-      () => {
-        // onSuccess — Paystack's popup confirmed the charge went through.
-        // We deliberately do NOT write payment_status from the browser.
-        // Only the server-side webhook (api/paystack-webhook.ts) is trusted
-        // to do that, because it verifies Paystack's signature using a
-        // secret key the browser never has access to. The order
-        // confirmation page polls until the webhook has done its job.
-        cart.clearCart()
-        submitting.value = false
-        router.push(`/orders/${order.ref}`)
-      },
-      () => {
-        // onCancel — user closed the Paystack popup without paying.
-        formError.value =
-          `Payment was cancelled. Your order ${order.ref} is saved as pending — ` +
-          'you can retry from your dashboard.'
-        submitting.value = false
+    let payment
+    try { payment=await orderPayment(order.id,'start',order.total_ngn) }
+    catch(e){
+      if(e instanceof PaymentPriceChangedError){
+        submitting.value=false
+        await router.push(`/orders/${order.ref}`)
+        return
       }
+      throw e
+    }
+    if(payment.status!=='ready'||!payment.access_code){
+      submitting.value=false
+      await router.push(`/orders/${order.ref}`)
+      return
+    }
+    await openPaystackPopup(payment.access_code,
+      ()=>{
+        // Do not clear the cart until the server confirms the transaction.
+        submitting.value=false
+        router.push(`/orders/${order.ref}?payment=returned`)
+      },
+      ()=>{
+        formError.value=`Payment was closed. Order ${order.ref} is saved; resume it here or from your dashboard.`
+        submitting.value=false
+      },
+      message=>{formError.value=message;submitting.value=false}
     )
   } catch (e) {
     if (e instanceof TotalChangedError) {
