@@ -131,6 +131,7 @@ const SLUG_RE = /^(.+?)--serves(\d+)(?:--(.+))?$/
 export const priceMealKitSlug = (slug: string): PricedMealKit | null => {
   const [, kitSlug, servings, addOns] = slug.match(SLUG_RE) ?? []
   if (!kitSlug || !servings) return null
+  if (!Object.prototype.hasOwnProperty.call(MEAL_KITS, kitSlug)) return null
   const kit = MEAL_KITS[kitSlug]
   if (!kit) return null
 
@@ -143,6 +144,8 @@ export const priceMealKitSlug = (slug: string): PricedMealKit | null => {
     for (const part of addOns.split('_')) {
       const [, addOnId, quantity] = part.match(/^(.+)x(\d+)$/) ?? []
       if (!addOnId || !quantity) throw new Error(`Unknown add-on in ${kit.name}`)
+      if (!Object.prototype.hasOwnProperty.call(kit.addOns, addOnId))
+        throw new Error(`Unknown add-on in ${kit.name}`)
       const addOn = kit.addOns[addOnId]
       const qty = parseInt(quantity, 10)
       if (!addOn || qty < 1 || qty > 99) throw new Error(`Unknown add-on in ${kit.name}`)
