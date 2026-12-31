@@ -1,80 +1,57 @@
+interface PopupCallbacks {
+  onSuccess: (response: { reference: string }) => void
+  onCancel: () => void
+  onError: (error: { message?: string }) => void
+}
 declare global {
   interface Window {
-    PaystackPop?: {
-      setup: (options: PaystackSetupOptions) => { openIframe: () => void }
+    PaystackPop?: new () => {
+      resumeTransaction: (accessCode: string, callbacks: PopupCallbacks) => unknown
     }
   }
 }
 
-interface PaystackSetupOptions {
-  key:       string
-  email:     string
-  amount:    number
-  ref:       string
-  currency?: string
-  metadata?: Record<string, unknown>
-  callback:  (response: { reference: string; status: string; trans: string; transaction: string }) => void
-  onClose:   () => void
-}
-
-let scriptLoadPromise: Promise<void> | null = null
-
-const loadPaystackScript = (): Promise<void> => {
+let loading: Promise<void> | null = null
+const loadScript = (): Promise<void> => {
   if (window.PaystackPop) return Promise.resolve()
-  if (scriptLoadPromise) return scriptLoadPromise
-
-  scriptLoadPromise = new Promise((resolve, reject) => {
+  if (loading) return loading
+  loading = new Promise<void>((resolve, reject) => {
     const script = document.createElement('script')
-    script.src = 'https://js.paystack.co/v1/inline.js'
+    script.src = 'https://js.paystack.co/v2/inline.js'
     script.async = true
     script.onload = () => resolve()
-    script.onerror = () => reject(new Error('Failed to load Paystack script — check your network connection.'))
+    script.onerror = () => {
+      script.remove()
+      reject(new Error('Could not load Paystack. Check your connection.'))
+    }
     document.head.appendChild(script)
+  }).catch((error) => {
+    loading = null
+    throw error
   })
-
-  return scriptLoadPromise
+  return loading
 }
 
-export interface PaystackChargeParams {
-  email:     string
-  amountNgn: number
-  ref:       string
-  metadata?: Record<string, unknown>
-}
-
+// The access code comes from our authenticated server, which initializes
+// the amount, customer email, reference, currency and channels itself.
 export const usePaystack = () => {
-  const publicKey = import.meta.env.VITE_PAYSTACK_PUBLIC_KEY as string | undefined
-
   const openPaystackPopup = async (
-    params: PaystackChargeParams,
-    onSuccess: (reference: string, raw: unknown) => void,
-    onCancel: () => void
+    accessCode: string,
+    onSuccess: () => void,
+    onCancel: () => void,
+    onError: (message: string) => void,
   ) => {
-    if (!publicKey) {
-      throw new Error(
-        'Paystack public key is missing. Set VITE_PAYSTACK_PUBLIC_KEY in your .env.local.'
-      )
-    }
-
-    await loadPaystackScript()
-
+    await loadScript()
     if (!window.PaystackPop) {
-      throw new Error('Paystack script loaded but PaystackPop is unavailable. Try again.')
+      loading = null
+      throw new Error('Paystack is unavailable. Try again.')
     }
-
-    const handler = window.PaystackPop.setup({
-      key:      publicKey,
-      email:    params.email,
-      amount:   Math.round(params.amountNgn * 100),
-      ref:      params.ref,
-      currency: 'NGN',
-      metadata: params.metadata,
-      callback: (response) => { onSuccess(response.reference, response) },
-      onClose:  () => { onCancel() },
+    const popup = new window.PaystackPop()
+    await popup.resumeTransaction(accessCode, {
+      onSuccess: () => onSuccess(),
+      onCancel,
+      onError: (e) => onError(e?.message || 'Could not open the payment. Check your saved order.'),
     })
-
-    handler.openIframe()
   }
-
-  return { openPaystackPopup, isConfigured: !!publicKey }
+  return { openPaystackPopup }
 }

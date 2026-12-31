@@ -19,30 +19,25 @@
 
 import type { VercelRequest, VercelResponse } from '@vercel/node'
 import { getAdminClient } from './_lib/env.js'
-import { getParcelQuote, QuoteError, PLACE_ID_RE } from './_lib/travo.js'
-import { estimateWeightKg } from './_lib/weight.js'
-import { priceMealKitSlug } from './_lib/mealKits.js'
+import { PLACE_ID_RE } from './_lib/travo.js'
+import { OrderError, kobo, priceOrder } from './_lib/checkoutPricing.js'
+import { createHash } from 'node:crypto'
 
 const MAX_LINES = 40
 const MAX_QTY = 10000
 
-class OrderError extends Error {
-  status: number
-  constructor(message: string, status = 422) {
-    super(message)
-    this.status = status
-  }
-}
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-interface PricedLine {
-  slug: string
-  name: string
-  unit: string
-  quantity: number
-  unitPriceKobo: number
-}
-
-const kobo = (n: unknown) => Math.round(Number(n) * 100)
+const publicOrder = (order: any) => ({
+  id: order.id,
+  ref: order.ref,
+  subtotal_ngn: order.subtotal_ngn,
+  delivery_fee_ngn: order.delivery_fee_ngn,
+  total_ngn: order.total_ngn,
+  travo_quote_id: order.travo_quote_id,
+  travo_request_id: order.travo_request_id,
+  payment_status: order.payment_status,
+})
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Use POST' })
@@ -54,8 +49,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const token = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '')
     if (!token) return res.status(401).json({ error: 'Please sign in to place an order.' })
     const { data: auth, error: authErr } = await admin.auth.getUser(token)
-    if (authErr || !auth.user) return res.status(401).json({ error: 'Please sign in to place an order.' })
+    if (authErr || !auth.user)
+      return res.status(401).json({ error: 'Please sign in to place an order.' })
     const userId = auth.user.id
+    if (!process.env.PAYSTACK_SECRET_KEY) throw new OrderError('Payment is not configured.', 503)
 
     // ── 2. Validate what the browser sent ───────────────────────
     let body: any
@@ -65,6 +62,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       throw new OrderError('Request body must be valid JSON.', 400)
     }
 
+    const checkoutKey = typeof body?.checkout_key === 'string' ? body.checkout_key : ''
+    if (!UUID.test(checkoutKey)) throw new OrderError('Invalid checkout session. Refresh checkout.')
     const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '')
     const fullName = str(body.fullName, 120)
     const phone = str(body.phone, 30)
@@ -72,12 +71,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const state = str(body.state, 60)
     // Optional: the address suggestion the customer picked at checkout. Using it
     // here keeps the charged quote identical to the one they were shown.
-    const placeId = body.placeId === undefined || body.placeId === null ? undefined : String(body.placeId)
+    const placeId =
+      body.placeId === undefined || body.placeId === null ? undefined : String(body.placeId)
     if (placeId !== undefined && !PLACE_ID_RE.test(placeId)) {
       throw new OrderError('Invalid address selection. Please pick your address again.')
     }
     if (!fullName) throw new OrderError('Full name is required.')
-    if (phone.replace(/\D/g, '').length < 7) throw new OrderError('A valid phone number is required.')
+    if (phone.replace(/\D/g, '').length < 7)
+      throw new OrderError('A valid phone number is required.')
     if (address.length < (placeId ? 3 : 8)) throw new OrderError('Delivery address is required.')
     if (!state) throw new OrderError('Please select a delivery state.')
 
@@ -99,173 +100,69 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       if (!Number.isInteger(qty) || qty < 1 || qty > MAX_QTY) {
         throw new OrderError('Invalid quantity in your cart.')
       }
-      wanted.set(slug, (wanted.get(slug) ?? 0) + qty)
+      const count = (wanted.get(slug) ?? 0) + qty
+      if (count > MAX_QTY) throw new OrderError('Invalid quantity in your cart.')
+      wanted.set(slug, count)
     }
-    const slugs = [...wanted.keys()]
-
-    // ── 3. Price every line from trusted data ───────────────────
-    const nonKit = slugs.filter((s) => {
-      try {
-        return priceMealKitSlug(s) === null
-      } catch {
-        return false // malformed kit slug — handled below
-      }
-    })
-
-    const [prices, prods, vars] = await Promise.all([
-      admin
-        .from('product_prices')
-        .select('product_slug,product_name,price_ngn,unit,min_qty,is_available')
-        .in('product_slug', nonKit),
-      admin.from('products').select('slug,is_published').in('slug', nonKit),
-      admin.from('product_variants').select('slug,product_slug,is_active').in('slug', nonKit),
-    ])
-    for (const r of [prices, prods, vars]) if (r.error) throw r.error
-
-    const parentSlugs = [...new Set((vars.data ?? []).map((v) => v.product_slug))]
-    const parents = parentSlugs.length
-      ? await admin.from('products').select('slug,is_published').in('slug', parentSlugs)
-      : { data: [] as { slug: string; is_published: boolean }[], error: null }
-    if (parents.error) throw parents.error
-
-    const priceBySlug = new Map((prices.data ?? []).map((p) => [p.product_slug, p]))
-    const productBySlug = new Map((prods.data ?? []).map((p) => [p.slug, p]))
-    const variantBySlug = new Map((vars.data ?? []).map((v) => [v.slug, v]))
-    const parentBySlug = new Map((parents.data ?? []).map((p) => [p.slug, p]))
-
-    const lines: PricedLine[] = []
-    for (const [slug, quantity] of wanted) {
-      let kit: ReturnType<typeof priceMealKitSlug>
-      try {
-        kit = priceMealKitSlug(slug)
-      } catch {
-        throw new OrderError('An item in your cart is no longer available. Please remove it and try again.')
-      }
-      if (kit) {
-        lines.push({ slug, name: kit.name, unit: 'kit', quantity, unitPriceKobo: kobo(kit.unitPriceNgn) })
-        continue
-      }
-
-      const price = priceBySlug.get(slug)
-      if (!price) {
-        throw new OrderError('An item in your cart is no longer available. Please remove it and try again.')
-      }
-      // Hidden products / retired variants can't be bought even if a price row still exists.
-      const product = productBySlug.get(slug)
-      const variant = variantBySlug.get(slug)
-      const parent = variant ? parentBySlug.get(variant.product_slug) : undefined
-      if ((product && !product.is_published) || (variant && (!variant.is_active || !parent?.is_published))) {
-        throw new OrderError(`${price.product_name} is no longer available. Please remove it from your cart.`)
-      }
-      if (!price.is_available) {
-        throw new OrderError(`${price.product_name} is currently unavailable. Please remove it from your cart.`)
-      }
-      if (quantity < price.min_qty) {
-        throw new OrderError(`${price.product_name} has a minimum order of ${price.min_qty} ${price.unit}.`)
-      }
-      lines.push({
-        slug,
-        name: price.product_name,
-        unit: price.unit,
-        quantity,
-        unitPriceKobo: kobo(price.price_ngn),
-      })
+    const fingerprint = createHash('sha256')
+      .update(
+        JSON.stringify([
+          [...wanted.entries()].sort(([a], [b]) => a.localeCompare(b)),
+          fullName,
+          phone,
+          address,
+          state,
+          placeId ?? '',
+        ]),
+      )
+      .digest('hex')
+    const { data: existing, error: existingErr } = await admin
+      .from('orders')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('checkout_key', checkoutKey)
+      .maybeSingle()
+    if (existingErr) throw existingErr
+    if (existing) {
+      if (existing.checkout_fingerprint !== fingerprint)
+        throw new OrderError('Checkout details changed. Review your saved order.', 409)
+      return res.status(200).json({ order: publicOrder(existing) })
     }
-
-    const subtotalKobo = lines.reduce((s, l) => s + l.unitPriceKobo * l.quantity, 0)
-
-    // ── 4. Delivery fee: ask Travo ourselves ────────────────────
-    let quote
-    try {
-      quote = await getParcelQuote({
-        address,
-        state,
-        weightKg: estimateWeightKg(lines),
-        placeId,
-      })
-    } catch (e) {
-      if (e instanceof QuoteError) throw new OrderError(e.message, e.status)
-      throw e
-    }
-    const feeKobo = kobo(quote.fee_ngn)
-    const totalKobo = subtotalKobo + feeKobo
-
-    // ── 5. Does it match what the customer was shown? ───────────
-    if (kobo(expectedTotal) !== totalKobo) {
+    const priced = await priceOrder(admin, wanted, address, state, placeId)
+    if (kobo(expectedTotal) !== kobo(priced.amounts.total_ngn)) {
       return res.status(409).json({
         code: 'TOTAL_CHANGED',
         error: 'Prices or delivery changed. Please review your order.',
-        items: lines.map((l) => ({ slug: l.slug, price_ngn: l.unitPriceKobo / 100 })),
-        quote: {
-          quote_id: quote.quote_id,
-          request_id: quote.request_id,
-          amount_kobo: quote.amount_kobo,
-          fee_ngn: quote.fee_ngn,
-        },
-        subtotal_ngn: subtotalKobo / 100,
-        delivery_fee_ngn: feeKobo / 100,
-        total_ngn: totalKobo / 100,
+        items: priced.lines.map((l) => ({ slug: l.slug, price_ngn: l.unitPriceKobo / 100 })),
+        quote: priced.quote,
+        ...priced.amounts,
       })
     }
-
-    // ── 6. Save the order (service role bypasses row-level security) ──
-    const orderRow = {
-      user_id: userId,
-      full_name: fullName,
-      phone,
-      delivery_address: address,
-      state,
-      delivery_fee_ngn: feeKobo / 100,
-      travo_quote_id: quote.quote_id,
-      travo_request_id: quote.request_id,
-      subtotal_ngn: subtotalKobo / 100,
-      total_ngn: totalKobo / 100,
-      // Not chosen here: Paystack lets the customer pick the channel in its popup.
-      // The webhook records the channel they actually used.
-      payment_method: null,
-      payment_status: 'pending',
-      order_status: 'pending',
+    const { data: order, error: saveErr } = await admin
+      .rpc('orena_save_checkout', {
+        p_user_id: userId,
+        p_checkout_key: checkoutKey,
+        p_fingerprint: fingerprint,
+        p_order: {
+          full_name: fullName,
+          phone,
+          delivery_address: address,
+          state,
+          travo_place_id: placeId ?? null,
+          ...priced.amounts,
+        },
+        p_items: priced.items,
+      })
+      .single()
+    if (saveErr) {
+      if (saveErr.message.includes('CHECKOUT_KEY_CONFLICT'))
+        throw new OrderError('Checkout details changed. Review your saved order.', 409)
+      throw saveErr
     }
-
-    // The order reference is generated by a database trigger from a running
-    // count, so two simultaneous orders can collide; retry on that.
-    let order: any = null
-    for (let attempt = 0; attempt < 3 && !order; attempt++) {
-      const { data, error } = await admin.from('orders').insert(orderRow).select().single()
-      if (!error) order = data
-      else if (error.code !== '23505' || attempt === 2) throw error
-    }
-
-    const { error: itemsErr } = await admin.from('order_items').insert(
-      lines.map((l) => ({
-        order_id: order.id,
-        product_slug: l.slug,
-        product_name: l.name,
-        quantity: l.quantity,
-        unit: l.unit,
-        price_ngn: l.unitPriceKobo / 100,
-        subtotal_ngn: (l.unitPriceKobo * l.quantity) / 100,
-      })),
-    )
-    if (itemsErr) {
-      // Don't leave a half-built order behind.
-      await admin.from('orders').delete().eq('id', order.id)
-      throw itemsErr
-    }
-
-    return res.status(200).json({
-      order: {
-        id: order.id,
-        ref: order.ref,
-        subtotal_ngn: order.subtotal_ngn,
-        delivery_fee_ngn: order.delivery_fee_ngn,
-        total_ngn: order.total_ngn,
-        travo_quote_id: order.travo_quote_id,
-        travo_request_id: order.travo_request_id,
-      },
-    })
+    return res.status(200).json({ order: publicOrder(order) })
   } catch (e) {
-    if (e instanceof OrderError) return res.status(e.status).json({ error: e.message })
+    if (e instanceof OrderError)
+      return res.status(e.status).json({ error: e.message, code: e.code })
     console.error('create-order error', e)
     return res.status(500).json({ error: 'Could not place your order. Please try again.' })
   }

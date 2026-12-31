@@ -22,6 +22,7 @@ export interface CreatedOrder {
   total_ngn: number
   travo_quote_id: string | null
   travo_request_id: string | null
+  payment_status: Order['payment_status']
 }
 
 export interface TotalChangedDetails {
@@ -39,6 +40,40 @@ export class TotalChangedError extends Error {
     super('Prices or delivery changed. Please review your order.')
     this.details = details
   }
+}
+
+export interface PaymentSession {
+  status: 'ready' | 'pending' | 'paid' | 'failed'
+  access_code?: string
+  reference?: string
+  message?: string
+}
+export interface PaymentReview {
+  review_key: string
+  items: {product_slug:string;product_name:string;quantity:number;unit:string;price_ngn:number;subtotal_ngn:number}[]
+  subtotal_ngn:number
+  delivery_fee_ngn:number
+  total_ngn:number
+}
+export class PaymentPriceChangedError extends Error {
+  details: PaymentReview
+  constructor(details:PaymentReview) { super('Review the updated order total before paying.'); this.details=details }
+}
+
+export const orderPayment = async (
+  orderId:string, action:'start'|'verify', expectedTotalNgn?:number,reviewKey?:string
+):Promise<PaymentSession>=>{
+  const {data}=await supabase.auth.getSession()
+  const token=data.session?.access_token
+  if(!token) throw new Error('Please sign in.')
+  const response=await fetch('/api/order-payment',{
+    method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
+    body:JSON.stringify({order_id:orderId,action,expected_total_ngn:expectedTotalNgn,review_key:reviewKey})
+  })
+  const body=await response.json().catch(()=>({}))
+  if(response.status===409&&body.code==='PAYMENT_PRICE_CHANGED') throw new PaymentPriceChangedError(body as PaymentReview)
+  if(!response.ok) throw new Error(body.error||'Unable to check payment. Try again.')
+  return body as PaymentSession
 }
 
 export const useOrdersStore = defineStore('orders', () => {
@@ -86,6 +121,7 @@ export const useOrdersStore = defineStore('orders', () => {
     /** place_id of the address suggestion the customer picked, if any. */
     placeId?: string | null
     expectedTotalNgn: number
+    checkoutKey: string
   }): Promise<CreatedOrder> => {
     const { data: sessionData } = await supabase.auth.getSession()
     const token = sessionData.session?.access_token
@@ -102,6 +138,7 @@ export const useOrdersStore = defineStore('orders', () => {
         state: params.state,
         ...(params.placeId ? { placeId: params.placeId } : {}),
         expected_total_ngn: params.expectedTotalNgn,
+        checkout_key: params.checkoutKey,
       }),
     })
     const body = await res.json().catch(() => ({}))
@@ -112,8 +149,6 @@ export const useOrdersStore = defineStore('orders', () => {
     if (!res.ok) throw new Error(body.error || 'Could not place your order. Please try again.')
 
     const created = body.order as CreatedOrder
-    // Keep the "my orders" list fresh without a second round trip.
-    orders.value = orders.value.filter((o) => o.id !== created.id)
     return created
   }
 

@@ -42,6 +42,64 @@
           </div>
         </div>
 
+        <!-- Payment recovery: existing order, never a second order. -->
+        <div
+          v-if="
+            order && order.payment_status !== 'paid' && order.order_status === 'pending'
+          "
+          class="border-2 border-earth-200 rounded-2xl p-6 bg-white space-y-3"
+        >
+          <p class="font-bold text-earth-900">Payment</p>
+          <p v-if="!order.checkout_key" class="text-sm text-earth-600">
+            This order was created using the earlier payment flow. Contact support with
+            your order reference before paying again.
+          </p>
+          <template v-else>
+            <p v-if="paymentMessage" class="text-sm text-earth-600" aria-live="polite">
+              {{ paymentMessage }}
+            </p>
+            <div
+              v-if="paymentReview"
+              class="p-4 bg-amber-50 border border-amber-200 rounded-xl space-y-2 text-sm"
+            >
+              <p class="font-bold text-earth-900">Updated order price</p>
+              <p
+                v-for="line in paymentReview.items"
+                :key="line.product_slug"
+                class="flex justify-between gap-2"
+              >
+                <span>{{ line.product_name }} × {{ line.quantity }}</span>
+                <span>{{ formatNgn(line.subtotal_ngn) }}</span>
+              </p>
+              <p>Delivery: {{ formatNgn(paymentReview.delivery_fee_ngn) }}</p>
+              <p class="font-bold">New total: {{ formatNgn(paymentReview.total_ngn) }}</p>
+              <p>Review the updated amount before continuing.</p>
+            </div>
+            <div class="flex gap-3 flex-wrap">
+              <button
+                @click="retryPayment"
+                :disabled="paymentBusy || checkingPayment"
+                class="btn-primary justify-center py-3 px-5 disabled:opacity-50"
+              >
+                {{
+                  paymentBusy
+                    ? "Preparing payment…"
+                    : paymentReview
+                    ? "Confirm updated amount and pay"
+                    : `Pay ${formatNgn(order.total_ngn)}`
+                }}
+              </button>
+              <button
+                @click="checkPayment"
+                :disabled="checkingPayment || paymentBusy"
+                class="btn-secondary justify-center py-3 px-5 disabled:opacity-50"
+              >
+                {{ checkingPayment ? "Checking…" : "Check payment status" }}
+              </button>
+            </div>
+          </template>
+        </div>
+
         <!-- Order items -->
         <div class="border-2 border-earth-200 rounded-2xl p-6 bg-white">
           <h3 class="font-bold text-earth-900 mb-5">Order Items</h3>
@@ -124,12 +182,23 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import { useRoute } from "vue-router";
-import { useOrdersStore } from "../stores/orders";
+import { useOrdersStore, orderPayment, PaymentPriceChangedError, type PaymentReview } from "../stores/orders";
+import { usePaystack } from "../composables/usePaystack";
+import { useCartStore } from "../stores/cart";
+import { useAuthStore } from "../stores/auth";
+import { finishCheckout } from "../utils/checkoutSession";
 import type { Order, OrderItem } from "../types/database";
 import { useSeo } from "../composables/useSeo";
 
 const route = useRoute();
 const ordersStore = useOrdersStore();
+const auth = useAuthStore();
+const cart = useCartStore();
+const {openPaystackPopup}=usePaystack();
+const paymentMessage=ref('');
+const paymentBusy=ref(false);
+const checkingPayment=ref(false);
+const paymentReview=ref<PaymentReview|null>(null);
 
 useSeo({
   title: "Order Confirmation",
@@ -142,75 +211,111 @@ const items = ref<OrderItem[]>([]);
 const loading = ref(true);
 const itemsLoading = ref(true);
 
-// Poll while payment_status is still 'pending' — the webhook is the only
-// thing allowed to flip it to 'paid'/'failed', and it can take a few
-// seconds to arrive after Paystack's popup closes.
-//
-// Window extended for local dev: observed a real webhook call taking
-// 6.97s round-trip through ngrok + a cold-starting `vercel dev` function,
-// and Paystack retries on slow responses, which can double that. The old
-// ~1 minute window was cutting it close. Production (real Vercel, no
-// ngrok hop, no cold start after warmup) shouldn't need this much slack —
-// safe to dial back down once verified there, per the pending-verification
-// item in the project doc.
-const POLL_INTERVAL_MS = 3000;
-const MAX_POLL_ATTEMPTS = 60; // ~3 minutes of polling before giving up
-let pollTimer: ReturnType<typeof setInterval> | null = null;
-let pollAttempts = 0;
-const pollTimedOut = ref(false);
+// Poll Supabase; explicitly verify with Paystack on return or on request.
+const POLL_INTERVAL_MS=3000;
+const MAX_POLL_ATTEMPTS=60;
+let pollTimer:ReturnType<typeof setInterval>|null=null;
+let pollAttempts=0;
+let pollBusy=false;
+let disposed=false;
+const pollTimedOut=ref(false);
 
-const loadOrder = async () => {
-  const refParam = route.params.ref as string;
-  const result = await ordersStore.fetchOrderByRef(refParam);
-  order.value = result;
-  loading.value = false;
-
-  if (result && items.value.length === 0) {
-    itemsLoading.value = true;
-    items.value = await ordersStore.fetchOrderItems(result.id);
-    itemsLoading.value = false;
+const stopPolling=()=>{
+  if(pollTimer){clearInterval(pollTimer);pollTimer=null}
+};
+const startPolling=()=>{
+  if(disposed||pollTimer||order.value?.payment_status!=='pending') return;
+  pollAttempts=0;
+  pollTimedOut.value=false;
+  pollTimer=setInterval(poll,POLL_INTERVAL_MS);
+};
+const loadOrder=async()=>{
+  const result=await ordersStore.fetchOrderByRef(route.params.ref as string);
+  if(disposed) return;
+  if(result) order.value=result;
+  loading.value=false;
+  if(result){
+    itemsLoading.value=true;
+    const freshItems=await ordersStore.fetchOrderItems(result.id);
+    if(disposed) return;
+    items.value=freshItems;
+    itemsLoading.value=false;
+    if(result.payment_status==='paid'){
+      stopPolling();
+      paymentReview.value=null;
+      if(auth.user&&freshItems.length) finishCheckout(auth.user.id,result.ref,freshItems,cart.items,()=>cart.clearCart());
+    }
+  }
+};
+async function poll(){
+  if(disposed||!order.value||pollBusy) return;
+  if(order.value.payment_status!=='pending'){stopPolling();return}
+  if(++pollAttempts>=MAX_POLL_ATTEMPTS){pollTimedOut.value=true;stopPolling();return}
+  pollBusy=true;
+  try{
+    const refreshed=await ordersStore.fetchOrderByRef(order.value.ref);
+    if(disposed||!refreshed) return;
+    if(refreshed.payment_status!=='pending'){await loadOrder();stopPolling()}
+    else order.value=refreshed;
+  } finally{pollBusy=false}
+}
+const checkPayment=async()=>{
+  if(!order.value?.checkout_key||checkingPayment.value||paymentBusy.value||order.value.payment_status==='paid') return;
+  checkingPayment.value=true;paymentMessage.value='';
+  try{
+    const result=await orderPayment(order.value.id,'verify');
+    paymentMessage.value=result.status==='paid'?'Payment verified.':result.status==='failed'
+      ?'The payment did not succeed. You may retry this order.':'Payment is not confirmed. If you already transferred, wait before paying again.';
+    await loadOrder();
+    startPolling();
+  } catch(e){paymentMessage.value=e instanceof Error?e.message:'Could not check payment.'}
+  finally{checkingPayment.value=false}
+};
+const orderIsPaid=()=>order.value?.payment_status==='paid';
+const retryPayment=async()=>{
+  if(!order.value?.checkout_key||paymentBusy.value||checkingPayment.value||orderIsPaid()) return;
+  paymentBusy.value=true;paymentMessage.value='';
+  try{
+    const result=await orderPayment(order.value.id,'start',paymentReview.value?.total_ngn??order.value.total_ngn,paymentReview.value?.review_key);
+    if(result.status==='ready'&&result.access_code){
+      paymentReview.value=null;
+      await loadOrder();
+      if(disposed||orderIsPaid()){paymentBusy.value=false;return}
+      await openPaystackPopup(result.access_code,()=>{
+        paymentBusy.value=false;
+        void checkPayment();
+      },()=>{
+        paymentBusy.value=false;
+        paymentMessage.value='Payment window closed. This order is saved; check its status before paying again.';
+        startPolling();
+      },message=>{paymentBusy.value=false;paymentMessage.value=message});
+    }else{
+      paymentBusy.value=false;
+      paymentMessage.value=result.message??(result.status==='paid'?'Payment verified.':'Payment is not confirmed. Check payment status.');
+      await loadOrder();
+      startPolling();
+    }
+  }catch(e){
+    if(e instanceof PaymentPriceChangedError){paymentReview.value=e.details;paymentMessage.value=e.message}
+    else paymentMessage.value=e instanceof Error?e.message:'Could not resume your payment.';
+    paymentBusy.value=false;
   }
 };
 
-const poll = async () => {
-  if (!order.value) return;
-  if (order.value.payment_status !== "pending") {
-    stopPolling();
-    return;
-  }
-  pollAttempts++;
-  if (pollAttempts >= MAX_POLL_ATTEMPTS) {
-    pollTimedOut.value = true;
-    stopPolling();
-    return;
-  }
-  const refreshed = await ordersStore.fetchOrderByRef(order.value.ref);
-  if (refreshed) order.value = refreshed;
-};
-
-const stopPolling = () => {
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
-  }
-};
-
-onMounted(async () => {
+onMounted(async()=>{
   await loadOrder();
-  if (order.value && order.value.payment_status === "pending") {
-    pollTimer = setInterval(poll, POLL_INTERVAL_MS);
+  if(order.value?.payment_status==='pending'){
+    startPolling();
+    if(route.query.payment==='returned') await checkPayment();
   }
 });
-
-onUnmounted(() => {
-  stopPolling();
-});
+onUnmounted(()=>{disposed=true;stopPolling()});
 
 const formatNgn = (amount: number) =>
   new Intl.NumberFormat("en-NG", {
     style: "currency",
     currency: "NGN",
-    maximumFractionDigits: 0,
+    maximumFractionDigits: 2,
   }).format(amount);
 
 const statusHeading = computed(() => {
@@ -218,7 +323,7 @@ const statusHeading = computed(() => {
   if (order.value.payment_status === "paid") return "Payment confirmed";
   if (order.value.payment_status === "failed") return "Payment failed";
   if (pollTimedOut.value) return "Still confirming your payment";
-  return "Confirming your payment…";
+  return order.value.paystack_ref ? "Payment pending" : "Awaiting payment";
 });
 
 const statusSubtext = computed(() => {
@@ -227,12 +332,12 @@ const statusSubtext = computed(() => {
     return `Your order is confirmed and being prepared. Reference: ${order.value.ref}.`;
   }
   if (order.value.payment_status === "failed") {
-    return "Your payment did not go through. You can retry from your dashboard.";
+    return "Your payment did not go through. Retry this order below if it is eligible.";
   }
   if (pollTimedOut.value) {
     return "This is taking longer than expected. Check your dashboard shortly, or contact support with your order reference if it doesn't update.";
   }
-  return "We're waiting for confirmation from Paystack. This usually takes a few seconds — no need to refresh.";
+  return "This order is not paid yet. If you already paid, check payment status before trying again.";
 });
 
 const statusIcon = computed(() => {

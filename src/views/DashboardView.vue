@@ -82,9 +82,28 @@
 
       <!-- ── Orders panel ──────────────────────────────────────────── -->
       <div v-if="activeTab === 'orders'">
-        <!-- Empty state — orders.ts not built yet, this is the real
-             intended state, not a loading placeholder -->
-        <div class="border-2 border-dashed border-earth-300 rounded-3xl p-14 text-center bg-white">
+        <div v-if="ordersStore.loading" class="text-sm text-earth-500 p-6">Loading your orders…</div>
+        <div v-else-if="ordersStore.error" class="text-sm text-red-600 p-6">
+          {{ ordersStore.error }}
+          <button v-if="auth.user" class="underline ml-2" @click="reloadOrders">Retry</button>
+        </div>
+        <div v-else-if="myOrders.length" class="space-y-3">
+          <RouterLink v-for="order in myOrders" :key="order.id" :to="`/orders/${order.ref}`"
+            class="flex flex-wrap gap-3 items-center justify-between p-5 bg-white border-2 border-earth-200 rounded-2xl hover:border-forest-300">
+            <div>
+              <p class="font-bold text-earth-900">{{ order.ref }}</p>
+              <p class="text-xs text-earth-500">{{ formatDate(order.created_at) }}</p>
+            </div>
+            <div>
+              <p class="font-semibold">{{ formatMoney(order.total_ngn) }}</p>
+              <p class="text-xs text-earth-600 capitalize">{{ order.order_status }} · {{ order.payment_status }}</p>
+            </div>
+            <span class="text-sm font-semibold text-forest-700">
+              {{ order.checkout_key && order.order_status === 'pending' && order.payment_status !== 'paid' ? 'Pay now →' : 'View order →' }}
+            </span>
+          </RouterLink>
+        </div>
+        <div v-else class="border-2 border-dashed border-earth-300 rounded-3xl p-14 text-center bg-white">
           <p class="text-5xl mb-4">📦</p>
           <h3 class="text-lg font-bold text-earth-900 mb-2">No orders yet</h3>
           <p class="text-earth-500 mb-7 max-w-sm mx-auto text-sm leading-relaxed">
@@ -307,10 +326,12 @@ import { ref, computed, reactive, watch, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useQuoteStore } from '../stores/quotes'
+import { useOrdersStore } from '../stores/orders'
 import { useSeo } from '../composables/useSeo'
 
 const auth       = useAuthStore()
 const quoteStore = useQuoteStore()
+const ordersStore = useOrdersStore()
 const router     = useRouter()
 
 useSeo({
@@ -338,6 +359,11 @@ onMounted(async () => {
     await quoteStore.fetchMyQuotes(auth.user.id)
   }
 })
+
+const reloadOrders=()=>{const id=auth.user?.id; if(id) void ordersStore.fetchMyOrders(id)}
+watch(() => auth.user?.id, () => reloadOrders(), {immediate:true})
+const myOrders = computed(()=>ordersStore.orders.filter(o=>o.user_id===auth.user?.id))
+const formatMoney=(amount:number)=>new Intl.NumberFormat('en-NG',{style:'currency',currency:'NGN',maximumFractionDigits:2}).format(amount)
 
 const quotes        = computed(() => quoteStore.quotes)
 const loadingQuotes = computed(() => quoteStore.loading)
@@ -378,10 +404,9 @@ const formatDate = (dateStr: string) =>
   })
 
 // ── Slim status strip — replaces the 4-tile stats grid.
-//    Orders count is hardcoded to 0 until orders.ts exists; swap in
-//    real data once that store is built. ───────────────────────────
+//    Real customer order count.
 const statusStrip = computed(() => [
-  { value: 0,                      label: 'Orders' },
+  { value: myOrders.value.length,   label: 'Orders' },
   { value: quotes.value.length,     label: 'Quote Requests' },
   {
     value: quotes.value.filter(q => ['pending', 'reviewing', 'sourcing'].includes(q.status)).length,

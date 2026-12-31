@@ -115,6 +115,7 @@ export interface Order {
   total_ngn: number
   payment_method: PaymentMethod | null
   payment_status: PaymentStatus
+  checkout_key?: string | null
   paystack_ref: string | null
   paystack_data: Record<string, unknown> | null
   order_status: OrderStatus

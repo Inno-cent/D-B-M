@@ -44,12 +44,13 @@ export const usePricesStore = defineStore('prices', () => {
       .from('product_prices')
       .select('*')
       .eq('product_slug', slug)
-      .single()
+      // Some cart slugs (such as meal kits) have no product_prices row.
+      .maybeSingle()
     if (err) {
       error.value = err.message
       return null
     }
-    return data as ProductPrice
+    return (data ?? null) as ProductPrice | null
   }
 
   const updatePrice = async (slug: string, newPriceNgn: number) => {
