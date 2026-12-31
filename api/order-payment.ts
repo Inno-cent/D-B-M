@@ -76,6 +76,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     let active = history.find((a) => a.state === 'ready' || a.state === 'initializing')
     if (active) {
       const verified = await verifyPayment(active.reference)
+      console.log('[Payment verification]', {
+        reference: active.reference,
+        provider_status: verified?.status ?? 'not_found',
+        attempt_status: active.state,
+        test_mode: process.env.PAYSTACK_SECRET_KEY?.startsWith('sk_test_'),
+      })
       if (verified?.status === 'success') {
         const result = await settleSuccess(admin, verified)
         if (result === 'paid' || result === 'already')
@@ -88,23 +94,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       } else if (action === 'verify') {
         return res.status(200).json({ status: 'pending' })
       } else if (verified?.status && verified.status !== 'abandoned') {
-        return res
-          .status(200)
-          .json({
-            status: 'pending',
-            message: 'A payment is still being processed. Do not pay again; check status shortly.',
-          })
+        return res.status(200).json({
+          status: 'pending',
+          message: 'A payment is still being processed. Do not pay again; check status shortly.',
+        })
       } else {
         // Reopen the SAME access code only. A closed popup is not a failed charge.
         // Missing access code means initialization was interrupted; never guess a new reference.
         if (!active.access_code)
-          return res
-            .status(200)
-            .json({
-              status: 'pending',
-              message:
-                'Payment initialization is not yet confirmed. Check again shortly or contact support.',
-            })
+          return res.status(200).json({
+            status: 'pending',
+            message:
+              'Payment initialization is not yet confirmed. Check again shortly or contact support.',
+          })
         if (kobo(body.expected_total_ngn) !== Number(active.amount_kobo)) {
           throw new OrderError(
             'The saved order amount differs. Open the order details before paying.',
@@ -153,15 +155,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         kobo(expected) !== kobo(priced.amounts.total_ngn) ||
         (changed && body.review_key !== key)
       ) {
-        return res
-          .status(409)
-          .json({
-            code: 'PAYMENT_PRICE_CHANGED',
-            error: 'Review the updated prices and delivery fee before paying.',
-            review_key: key,
-            items: priced.items,
-            ...priced.amounts,
-          })
+        return res.status(409).json({
+          code: 'PAYMENT_PRICE_CHANGED',
+          error: 'Review the updated prices and delivery fee before paying.',
+          review_key: key,
+          items: priced.items,
+          ...priced.amounts,
+        })
       }
     }
     const reference = 'ORP-' + randomUUID()
@@ -187,12 +187,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (Number(attempt.amount_kobo) !== kobo(expected))
       throw new OrderError('The order total changed. Reload before paying.', 409)
     if (attempt.reference !== reference) {
-      return res
-        .status(200)
-        .json({
-          status: 'pending',
-          message: 'A payment session already exists. Check this order again shortly.',
-        })
+      return res.status(200).json({
+        status: 'pending',
+        message: 'A payment session already exists. Check this order again shortly.',
+      })
     }
     const accessCode = await initializePayment(auth.user.email, attempt)
     const { data: updated, error: updateError } = await admin
@@ -204,12 +202,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       .maybeSingle()
     if (updateError) throw updateError
     if (!updated)
-      return res
-        .status(200)
-        .json({
-          status: 'pending',
-          message: 'Payment status changed. Check the order before paying.',
-        })
+      return res.status(200).json({
+        status: 'pending',
+        message: 'Payment status changed. Check the order before paying.',
+      })
     const { data: latest, error: latestError } = await admin
       .from('orders')
       .select('payment_status,order_status,paystack_ref')

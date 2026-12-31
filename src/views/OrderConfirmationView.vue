@@ -20,8 +20,10 @@
         <p class="text-6xl mb-5">❓</p>
         <h3 class="text-xl font-bold text-earth-900 mb-3">Order not found</h3>
         <p class="text-earth-500 mb-8">
-          We couldn't find an order with that reference. If you just paid, check your
-          dashboard in a moment.
+          {{
+            orderLoadError ||
+            "We couldn't find an order with that reference. If you just paid, check your dashboard in a moment."
+          }}
         </p>
         <RouterLink to="/dashboard" class="btn-primary px-8 py-4"
           >Go to Dashboard →</RouterLink
@@ -57,6 +59,9 @@
           <template v-else>
             <p v-if="paymentMessage" class="text-sm text-earth-600" aria-live="polite">
               {{ paymentMessage }}
+            </p>
+            <p v-if="pollErrorMessage" class="text-sm text-earth-600" role="status">
+              {{ pollErrorMessage }}
             </p>
             <div
               v-if="paymentReview"
@@ -103,6 +108,9 @@
         <!-- Order items -->
         <div class="border-2 border-earth-200 rounded-2xl p-6 bg-white">
           <h3 class="font-bold text-earth-900 mb-5">Order Items</h3>
+          <p v-if="orderLoadError" class="text-sm text-earth-600 mb-3" role="status">
+            {{ orderLoadError }}
+          </p>
           <div v-if="itemsLoading" class="text-earth-400 text-sm">Loading items…</div>
           <div v-else class="space-y-3 text-sm">
             <div
@@ -210,70 +218,146 @@ const order = ref<Order | null>(null);
 const items = ref<OrderItem[]>([]);
 const loading = ref(true);
 const itemsLoading = ref(true);
+const orderLoadError = ref('');
 
-// Poll Supabase; explicitly verify with Paystack on return or on request.
+// Verify existing pending payments with the server on entry and on request.
+// Poll the database for asynchronous success webhooks, but stop after errors.
 const POLL_INTERVAL_MS=3000;
 const MAX_POLL_ATTEMPTS=60;
+const MAX_POLL_ERRORS=3;
 let pollTimer:ReturnType<typeof setInterval>|null=null;
 let pollAttempts=0;
 let pollBusy=false;
+let pollErrors=0;
+let pollRevision=0;
 let disposed=false;
 const pollTimedOut=ref(false);
+const pollErrorMessage=ref('');
 
 const stopPolling=()=>{
   if(pollTimer){clearInterval(pollTimer);pollTimer=null}
+  pollRevision++;
 };
 const startPolling=()=>{
-  if(disposed||pollTimer||order.value?.payment_status!=='pending') return;
+  if(disposed||pollTimer||checkingPayment.value||paymentBusy.value||
+    order.value?.payment_status!=='pending'||order.value.order_status!=='pending') return;
   pollAttempts=0;
+  pollErrors=0;
+  pollErrorMessage.value='';
   pollTimedOut.value=false;
   pollTimer=setInterval(poll,POLL_INTERVAL_MS);
 };
-const loadOrder=async()=>{
-  const result=await ordersStore.fetchOrderByRef(route.params.ref as string);
-  if(disposed) return;
-  if(result) order.value=result;
-  loading.value=false;
-  if(result){
-    itemsLoading.value=true;
-    const freshItems=await ordersStore.fetchOrderItems(result.id);
-    if(disposed) return;
-    items.value=freshItems;
-    itemsLoading.value=false;
-    if(result.payment_status==='paid'){
-      stopPolling();
-      paymentReview.value=null;
-      if(auth.user&&freshItems.length) finishCheckout(auth.user.id,result.ref,freshItems,cart.items,()=>cart.clearCart());
-    }
+// Bound UI waits even if Supabase is waiting for an auth lock or connection.
+async function readWithDeadline<T>(request: PromiseLike<T>): Promise<T>{
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try{
+    return await Promise.race([
+      request,
+      new Promise<never>((_,reject)=>{
+        timeout=setTimeout(()=>reject(new Error('Order data request timed out.')),12000);
+      }),
+    ]);
+  }finally{
+    if(timeout!==undefined) clearTimeout(timeout);
   }
+}
+const loadOrder=async()=>{
+  let result: Order | null;
+  try{
+    result=await readWithDeadline(ordersStore.fetchOrderByRef(route.params.ref as string));
+  }catch{
+    if(!disposed){
+      orderLoadError.value='Could not load your order. Check your connection or sign in again.';
+      loading.value=false;
+    }
+    return false;
+  }
+  if(disposed) return false;
+  loading.value=false;
+  if(!result){
+    orderLoadError.value='Could not read your order. Check your account and connection, then reload.';
+    return false;
+  }
+  orderLoadError.value='';
+  order.value=result;
+  if(result.payment_status==='paid'){
+    stopPolling();
+    paymentReview.value=null;
+  }
+  itemsLoading.value=true;
+  try{
+    const freshItems=await readWithDeadline(ordersStore.fetchOrderItems(result.id));
+    if(disposed) return false;
+    items.value=freshItems;
+    if(result.payment_status==='paid'&&auth.user&&freshItems.length) {
+      finishCheckout(auth.user.id,result.ref,freshItems,cart.items,()=>cart.clearCart());
+    }
+  }catch{
+    // Keep the already loaded order usable for payment verification.
+    if(!disposed) orderLoadError.value='Could not reload the order items. Refresh to see them.';
+  }finally{
+    if(!disposed) itemsLoading.value=false;
+  }
+  return !disposed;
 };
 async function poll(){
-  if(disposed||!order.value||pollBusy) return;
-  if(order.value.payment_status!=='pending'){stopPolling();return}
-  if(++pollAttempts>=MAX_POLL_ATTEMPTS){pollTimedOut.value=true;stopPolling();return}
+  if(disposed||!order.value||pollBusy||checkingPayment.value||paymentBusy.value) return;
+  if(order.value.payment_status!=='pending'||order.value.order_status!=='pending'){stopPolling();return}
+  if(++pollAttempts>MAX_POLL_ATTEMPTS){pollTimedOut.value=true;stopPolling();return}
   pollBusy=true;
+  const revision=pollRevision;
   try{
-    const refreshed=await ordersStore.fetchOrderByRef(order.value.ref);
-    if(disposed||!refreshed) return;
-    if(refreshed.payment_status!=='pending'){await loadOrder();stopPolling()}
-    else order.value=refreshed;
+    const refreshed=await readWithDeadline(ordersStore.fetchOrderByRef(order.value.ref));
+    if(disposed||revision!==pollRevision) return;
+    if(!refreshed) throw new Error('Order status unavailable');
+    pollErrors=0;
+    if(refreshed.payment_status!=='pending'||refreshed.order_status!=='pending'){
+      order.value=refreshed;
+      stopPolling();
+      await loadOrder();
+    } else order.value=refreshed;
+  } catch {
+    if(disposed||revision!==pollRevision) return;
+    if(++pollErrors>=MAX_POLL_ERRORS){
+      pollErrorMessage.value='Automatic order status updates stopped after repeated connection errors. Use Check payment status to verify the payment.';
+      pollTimedOut.value=true;
+      stopPolling();
+    }
   } finally{pollBusy=false}
 }
 const checkPayment=async()=>{
-  if(!order.value?.checkout_key||checkingPayment.value||paymentBusy.value||order.value.payment_status==='paid') return;
-  checkingPayment.value=true;paymentMessage.value='';
+  if(disposed||!order.value?.checkout_key||checkingPayment.value||paymentBusy.value||
+    order.value.payment_status==='paid'||order.value.order_status!=='pending') return;
+  const orderId=order.value.id;
+  stopPolling();
+  checkingPayment.value=true;
+  paymentMessage.value='Checking payment with Paystack…';
+  pollErrorMessage.value='';
+  let resumePolling=false;
   try{
-    const result=await orderPayment(order.value.id,'verify');
+    const result=await orderPayment(orderId,'verify');
+    if(disposed) return;
     paymentMessage.value=result.status==='paid'?'Payment verified.':result.status==='failed'
       ?'The payment did not succeed. You may retry this order.':'Payment is not confirmed. If you already transferred, wait before paying again.';
-    await loadOrder();
-    startPolling();
-  } catch(e){paymentMessage.value=e instanceof Error?e.message:'Could not check payment.'}
-  finally{checkingPayment.value=false}
+    if(result.status==='paid'||result.status==='failed') {
+      // Fetch the committed order status instead of inventing local DB values.
+      const refreshed=await loadOrder();
+      if(!disposed&&(!refreshed||order.value?.payment_status!==result.status)){
+        paymentMessage.value+=' The latest order details could not be confirmed. Reload before trying to pay again.';
+      }
+    }
+    resumePolling=result.status==='pending';
+  } catch(e){
+    if(!disposed) paymentMessage.value=e instanceof Error?e.message:'Could not check payment.';
+  } finally{
+    checkingPayment.value=false;
+    if(resumePolling) startPolling();
+  }
 };
 const orderIsPaid=()=>order.value?.payment_status==='paid';
 const retryPayment=async()=>{
   if(!order.value?.checkout_key||paymentBusy.value||checkingPayment.value||orderIsPaid()) return;
+  stopPolling();
   paymentBusy.value=true;paymentMessage.value='';
   try{
     const result=await orderPayment(order.value.id,'start',paymentReview.value?.total_ngn??order.value.total_ngn,paymentReview.value?.review_key);
@@ -286,9 +370,9 @@ const retryPayment=async()=>{
         void checkPayment();
       },()=>{
         paymentBusy.value=false;
-        paymentMessage.value='Payment window closed. This order is saved; check its status before paying again.';
-        startPolling();
-      },message=>{paymentBusy.value=false;paymentMessage.value=message});
+        paymentMessage.value='Payment window closed. Verifying the saved order before any retry…';
+        void checkPayment();
+      },message=>{paymentBusy.value=false;paymentMessage.value=message;void checkPayment()});
     }else{
       paymentBusy.value=false;
       paymentMessage.value=result.message??(result.status==='paid'?'Payment verified.':'Payment is not confirmed. Check payment status.');
@@ -304,10 +388,9 @@ const retryPayment=async()=>{
 
 onMounted(async()=>{
   await loadOrder();
-  if(order.value?.payment_status==='pending'){
-    startPolling();
-    if(route.query.payment==='returned') await checkPayment();
-  }
+  if(disposed||order.value?.payment_status!=='pending'||order.value.order_status!=='pending') return;
+  if(order.value.checkout_key&&order.value.paystack_ref) await checkPayment();
+  else startPolling();
 });
 onUnmounted(()=>{disposed=true;stopPolling()});
 

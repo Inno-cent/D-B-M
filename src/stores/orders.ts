@@ -25,6 +25,14 @@ export interface CreatedOrder {
   payment_status: Order['payment_status']
 }
 
+export class PendingCheckoutError extends Error {
+  order: CreatedOrder
+  constructor(order: CreatedOrder) {
+    super('An unpaid order already contains the same cart.')
+    this.order = order
+  }
+}
+
 export interface TotalChangedDetails {
   items: { slug: string; price_ngn: number }[]
   quote: { quote_id: string; request_id: string | null; amount_kobo: number; fee_ngn: number }
@@ -60,20 +68,61 @@ export class PaymentPriceChangedError extends Error {
   constructor(details:PaymentReview) { super('Review the updated order total before paying.'); this.details=details }
 }
 
+// Prefer an already-synchronized, unexpired session for verification. If auth
+// must refresh, bound that wait so the status button cannot spin forever.
+async function paymentAccessToken(action: 'start' | 'verify'): Promise<string> {
+  if (action === 'verify') {
+    const auth = useAuthStore()
+    const cached = auth.session
+    if (cached?.access_token && cached.user.id === auth.user?.id &&
+        typeof cached.expires_at === 'number' && cached.expires_at > Date.now() / 1000 + 30) {
+      return cached.access_token
+    }
+  }
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  try {
+    const { data, error } = await Promise.race([
+      supabase.auth.getSession(),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error('Your sign-in session is not responding. Reload the page or sign in again.')), 12000)
+      }),
+    ])
+    if (error) throw new Error('Could not check your sign-in session. Please sign in again.')
+    const token = data.session?.access_token
+    if (!token) throw new Error('Please sign in.')
+    return token
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout)
+  }
+}
+
 export const orderPayment = async (
   orderId:string, action:'start'|'verify', expectedTotalNgn?:number,reviewKey?:string
 ):Promise<PaymentSession>=>{
-  const {data}=await supabase.auth.getSession()
-  const token=data.session?.access_token
-  if(!token) throw new Error('Please sign in.')
-  const response=await fetch('/api/order-payment',{
-    method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
-    body:JSON.stringify({order_id:orderId,action,expected_total_ngn:expectedTotalNgn,review_key:reviewKey})
-  })
-  const body=await response.json().catch(()=>({}))
-  if(response.status===409&&body.code==='PAYMENT_PRICE_CHANGED') throw new PaymentPriceChangedError(body as PaymentReview)
-  if(!response.ok) throw new Error(body.error||'Unable to check payment. Try again.')
-  return body as PaymentSession
+  const token = await paymentAccessToken(action)
+  const controller = action === 'verify' ? new AbortController() : undefined
+  const timeout = controller ? setTimeout(() => controller.abort(), 25000) : undefined
+  try {
+    const response = await fetch('/api/order-payment',{
+      method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},
+      body:JSON.stringify({order_id:orderId,action,expected_total_ngn:expectedTotalNgn,review_key:reviewKey}),
+      ...(controller ? { signal: controller.signal } : {}),
+    })
+    const body = await response.json().catch(() => ({}))
+    if(response.status===409&&body.code==='PAYMENT_PRICE_CHANGED') throw new PaymentPriceChangedError(body as PaymentReview)
+    if(!response.ok) throw new Error(body.error||'Unable to check payment. Try again.')
+    if (!['ready', 'pending', 'paid', 'failed'].includes(body.status)) {
+      throw new Error('The payment service returned an unexpected response. Check the order before trying again.')
+    }
+    return body as PaymentSession
+  } catch (error) {
+    if (controller?.signal.aborted) {
+      throw new Error('Payment verification timed out. Check payment status again before paying.')
+    }
+    throw error
+  } finally {
+    if (timeout !== undefined) clearTimeout(timeout)
+  }
 }
 
 export const useOrdersStore = defineStore('orders', () => {
@@ -122,6 +171,7 @@ export const useOrdersStore = defineStore('orders', () => {
     placeId?: string | null
     expectedTotalNgn: number
     checkoutKey: string
+    acknowledgedOrderId?: string
   }): Promise<CreatedOrder> => {
     const { data: sessionData } = await supabase.auth.getSession()
     const token = sessionData.session?.access_token
@@ -139,10 +189,19 @@ export const useOrdersStore = defineStore('orders', () => {
         ...(params.placeId ? { placeId: params.placeId } : {}),
         expected_total_ngn: params.expectedTotalNgn,
         checkout_key: params.checkoutKey,
+        ...(params.acknowledgedOrderId ? { acknowledged_order_id: params.acknowledgedOrderId } : {}),
       }),
     })
     const body = await res.json().catch(() => ({}))
 
+    if (res.status === 409 && body.code === 'PENDING_CHECKOUT_EXISTS') {
+      const candidate = body.order as CreatedOrder | undefined
+      if (!candidate || typeof candidate.id !== 'string' || typeof candidate.ref !== 'string' ||
+          typeof candidate.total_ngn !== 'number') {
+        throw new Error('Could not read your saved order. Refresh checkout before trying again.')
+      }
+      throw new PendingCheckoutError(candidate)
+    }
     if (res.status === 409 && body.code === 'TOTAL_CHANGED') {
       throw new TotalChangedError(body as TotalChangedDetails)
     }

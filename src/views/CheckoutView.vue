@@ -289,8 +289,25 @@
                 }}</span>
               </div>
             </div>
+            <!-- An unpaid order with the same cart exists under a different checkout key. -->
+            <div v-if="pendingCheckout" class="border-2 border-amber-300 bg-amber-50 rounded-2xl p-5 space-y-3" role="status">
+              <p class="font-bold text-amber-900">You already have an unpaid order</p>
+              <p class="text-sm text-amber-800">
+                {{ pendingCheckout.ref }} · {{ cart.formatNgn(pendingCheckout.total_ngn) }}.
+                It contains the same products and quantities. Resume it to review its saved delivery details. If you already paid, check that order first. Only start a new order if you intend a separate purchase.
+              </p>
+              <div class="flex flex-col gap-3">
+                <button type="button" @click="resumePendingCheckout" :disabled="submitting" class="btn-primary px-4 py-3">
+                  Resume existing order
+                </button>
+                <button type="button" @click="handlePay(pendingCheckout.id)" :disabled="submitting" class="btn-secondary px-4 py-3">
+                  Start a new order
+                </button>
+              </div>
+            </div>
             <button
-              @click="handlePay"
+              v-else
+              @click="handlePay()"
               :disabled="submitting"
               class="btn-primary w-full justify-center py-3.5 disabled:opacity-50 disabled:cursor-not-allowed"
             >
@@ -308,7 +325,7 @@
 import { ref, computed, watch, nextTick, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { useCartStore } from '../stores/cart'
-import { useOrdersStore, TotalChangedError, PaymentPriceChangedError, orderPayment, type PriceMismatch } from '../stores/orders'
+import { useOrdersStore, TotalChangedError, PaymentPriceChangedError, PendingCheckoutError, orderPayment, type PriceMismatch, type CreatedOrder } from '../stores/orders'
 import { useAuthStore } from '../stores/auth'
 import { usePaystack } from '../composables/usePaystack'
 import { useSeo } from '../composables/useSeo'
@@ -319,7 +336,7 @@ import {
   type AddressSuggestion,
 } from '../services/travoService'
 import { estimateCartWeightKg } from '../utils/cartWeight'
-import { checkoutKeyFor, rememberCheckoutOrder } from '../utils/checkoutSession'
+import { checkoutKeyFor, rememberCheckoutOrder, rememberResumedCheckout } from '../utils/checkoutSession'
 
 const router = useRouter()
 const cart     = useCartStore()
@@ -576,6 +593,14 @@ const applyLivePrices = () => {
 const formError = ref('')
 const submitting = ref(false)
 const savedOrderRef = ref<string | null>(null)
+const pendingCheckout = ref<CreatedOrder | null>(null)
+
+const resumePendingCheckout = async () => {
+  if (submitting.value || !pendingCheckout.value || !auth.user) return
+  const ref = pendingCheckout.value.ref
+  rememberResumedCheckout(auth.user.id, ref, cart.items)
+  await router.push(`/orders/${ref}`)
+}
 
 const validate = (): string | null => {
   if (!form.value.fullName.trim())  return 'Full name is required.'
@@ -586,8 +611,9 @@ const validate = (): string | null => {
   return null
 }
 
-const handlePay = async () => {
+const handlePay = async (acknowledgedOrderId?: string) => {
   if (submitting.value) return
+  if (pendingCheckout.value && acknowledgedOrderId !== pendingCheckout.value.id) return
   formError.value = ''
 
   const validationError = validate()
@@ -620,7 +646,8 @@ const handlePay = async () => {
       expectedTotalNgn: totalNgn.value,
     }
     const checkoutKey=await checkoutKeyFor(userId,details)
-    const order=await ordersStore.createOrder({...details,checkoutKey})
+    const order=await ordersStore.createOrder({...details,checkoutKey,acknowledgedOrderId})
+    pendingCheckout.value = null
     savedOrderRef.value=order.ref
     rememberCheckoutOrder(userId,checkoutKey,order.ref)
 
@@ -659,7 +686,10 @@ const handlePay = async () => {
       message=>{formError.value=message;submitting.value=false}
     )
   } catch (e) {
-    if (e instanceof TotalChangedError) {
+    if (e instanceof PendingCheckoutError) {
+      pendingCheckout.value = e.order
+      formError.value = ''
+    } else if (e instanceof TotalChangedError) {
       // Prices or the delivery fee moved since the customer last looked.
       // Nothing was created. Show the corrected numbers and let them confirm.
       const d = e.details
@@ -686,3 +716,4 @@ const handlePay = async () => {
   }
 }
 </script>
+
