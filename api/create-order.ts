@@ -64,6 +64,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     const checkoutKey = typeof body?.checkout_key === 'string' ? body.checkout_key : ''
     if (!UUID.test(checkoutKey)) throw new OrderError('Invalid checkout session. Refresh checkout.')
+    const acknowledgedOrderId = body.acknowledged_order_id ?? null
+    if (acknowledgedOrderId !== null &&
+        (typeof acknowledgedOrderId !== 'string' || !UUID.test(acknowledgedOrderId))) {
+      throw new OrderError('Invalid checkout recovery selection. Refresh checkout.', 400)
+    }
     const str = (v: unknown, max: number) => (typeof v === 'string' ? v.trim().slice(0, max) : '')
     const fullName = str(body.fullName, 120)
     const phone = str(body.phone, 30)
@@ -139,7 +144,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       })
     }
     const { data: order, error: saveErr } = await admin
-      .rpc('orena_save_checkout', {
+      .rpc('orena_save_checkout_guarded', {
         p_user_id: userId,
         p_checkout_key: checkoutKey,
         p_fingerprint: fingerprint,
@@ -152,6 +157,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           ...priced.amounts,
         },
         p_items: priced.items,
+        p_acknowledged_order_id: acknowledgedOrderId,
       })
       .single()
     if (saveErr) {
@@ -159,7 +165,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         throw new OrderError('Checkout details changed. Review your saved order.', 409)
       throw saveErr
     }
-    return res.status(200).json({ order: publicOrder(order) })
+    // The RPC is not represented in the generated Supabase types yet.
+    // Narrow its runtime result before reading either returned column.
+    if (
+      !order ||
+      typeof order !== 'object' ||
+      !('order_data' in order) ||
+      !order.order_data ||
+      typeof order.order_data !== 'object' ||
+      Array.isArray(order.order_data) ||
+      !('requires_confirmation' in order) ||
+      typeof order.requires_confirmation !== 'boolean'
+    ) {
+      throw new OrderError('Could not confirm your saved checkout. Please try again.', 503)
+    }
+    if (order.requires_confirmation) {
+      return res.status(409).json({
+        code: 'PENDING_CHECKOUT_EXISTS',
+        error: 'An unpaid order already contains the same cart.',
+        order: publicOrder(order.order_data),
+      })
+    }
+    return res.status(200).json({ order: publicOrder(order.order_data) })
   } catch (e) {
     if (e instanceof OrderError)
       return res.status(e.status).json({ error: e.message, code: e.code })
@@ -167,3 +194,4 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     return res.status(500).json({ error: 'Could not place your order. Please try again.' })
   }
 }
+
